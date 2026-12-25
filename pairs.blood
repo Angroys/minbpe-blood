@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+
+/// A hash table from a pair of token ids to a number, and the merging of one piece of text with it.
+namespace minbpe
+
+/// No entry, or no token.
+pub const NONE: u32 = 0xffff_ffff
+/// Between two pieces of text, in a row of cells.
+priv const EDGE: u32 = 0xffff_fffe
+/// A cell that is inside a longer token.
+priv const INSIDE: u32 = 0xffff_fffd
+priv const EMPTY: u64 = 0xffff_ffff_ffff_ffff
+/// Pieces longer than this are merged with a queue.
+priv const LONG_PIECE: u64 = 192
+
+/// Open addressing, at most five eighths full.
+pub struct PairTable {
+    priv keys: Vec<u64>
+    priv values: Vec<u32>
+    priv used: u64
+}
+
+pub fn PairTable.new() -> PairTable {
+    PairTable { keys: Vec.filled(16, EMPTY), values: Vec.filled(16, NONE), used: 0 }
+}
+
+@inline priv fn pair_key(left: u32, right: u32) -> u64 { (left.to_u64() << 32) | right.to_u64() }
+
+@inline priv fn slot_of(keys: Vec<u64>, key: u64) -> u64 {
+    let mask = keys.len() - 1
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let at = (h ^ (h >> 32)) & mask
+    while keys[at] != key && keys[at] != EMPTY { at = (at + 1) & mask }
+    at
+}
+
+pub fn PairTable.find(t: PairTable, left: u32, right: u32) -> u32 {
+    t.values[slot_of(t.keys, pair_key(left, right))]
+}
+
+/// Adds the pair, or gives it a new value.
+pub fn PairTable.put(mut t: PairTable, left: u32, right: u32, value: u32) {
+    if (t.used + 1) * 8 > t.keys.len() * 5 { grow_table(mut t) }
+    let key = pair_key(left, right)
+    let at = slot_of(t.keys, key)
+    if t.keys[at] == EMPTY { t.used += 1 }
+    t.keys[at] = key
+    t.values[at] = value
+}
+
+priv fn grow_table(mut t: PairTable) {
+    let size = t.keys.len() * 2
+    let keys: Vec<u64> = Vec.filled(size, EMPTY)
+    let values: Vec<u32> = Vec.filled(size, NONE)
+    for i in 0..t.keys.len() {
+        let key = t.keys[i]
+        if key == EMPTY { continue }
+        let at = slot_of(keys, key)
+        keys[at] = key
+        values[at] = t.values[i]
+    }
+    t.keys = keys
+    t.values = values
+}
+
+/// What merging needs: the token a pair becomes, and the length of each token.
+pub struct Ranks {
+    pub table: PairTable
+    /// In bytes, by token id.
+    priv lens: Vec<u32>
+    /// Every token is newer than both of its parts, which is so for every trained model.
+    priv ordered: bool
+}
+
+/// Buffers that are used again for each piece.
+pub struct Work {
+    pub ids: Vec<u32>
+    priv next: Vec<u32>
+    priv queue: Vec<u64>
+}
+
+pub fn Work.new() -> Work { Work { ids: [], next: [], queue: [] } }
+
+/// Merges `w.ids`, one token for each byte, as far as the model goes. As the original does: the pair that was
+/// learned first goes first, everywhere, from left to right.
+pub fn merge_piece(ranks: Ranks, mut w: Work) {
+    let n = w.ids.len()
+    if n < 2 { return }
+    if n > LONG_PIECE && ranks.ordered {
+        merge_long(ranks, mut w)
+        return
+    }
+    w.next.clear()
+    for i in 0..n - 1 { w.next.push(ranks.table.find(w.ids[i], w.ids[i + 1])) }
+    w.next.push(NONE)
+    while true {
+        let best = NONE
+        let from: u64 = 0
+        for i in 0..w.next.len() {
+            if w.next[i] < best {
+                best = w.next[i]
+                from = i
+            }
+        }
+        if best == NONE { return }
+        let len = w.ids.len()
+        let r = from
+        let k = from
+        while r < len {
+            // Equal ranks are equal pairs.
+            if w.next[r] == best {
+                w.ids[k] = best
+                r += 2
+            } else {
+                let id = w.ids[r]
+                w.ids[k] = id
+                r += 1
+            }
+            k += 1
+        }
+        w.ids.truncate(k)
+        // The ranks on both sides of a new token have changed.
+        w.next.truncate(0)
+        for i in 0..k - 1 { w.next.push(ranks.table.find(w.ids[i], w.ids[i + 1])) }
+        w.next.push(NONE)
+    }
+}
+
+/// The same result for a long piece, with a queue of (rank, position). Each token holds its id in its first and in
+/// its last cell.
+priv fn merge_long(ranks: Ranks, mut w: Work) {
+    let n = w.ids.len()
+    w.next.clear()
+    w.next.reserve(n + 2)
+    w.next.push(EDGE)
+    for id in w.ids { w.next.push(id) }
+    w.next.push(EDGE)
+    w.queue.clear()
+    for i in 1..n {
+        let rank = ranks.table.find(w.next[i], w.next[i + 1])
+        if rank != NONE { sift_up(mut w.queue, ~((rank.to_u64() << 32) | i)) }
+    }
+    while w.queue.len() > 0 {
+        let top = ~take_top(mut w.queue)
+        let rank = (top >> 32).to_u32()
+        let p = top & 0xffff_ffff
+        let a = w.next[p]
+        if a >= INSIDE { continue }
+        let la = ranks.lens[a.to_u64()].to_u64()
+        let q = p + la
+        // `p` can be the last cell of a newer token by now.
+        if q > n { continue }
+        let b = w.next[q]
+        // Cells that changed since: the pair here is another one now.
+        if b >= INSIDE || ranks.table.find(a, b) != rank { continue }
+        let lb = ranks.lens[b.to_u64()].to_u64()
+        let x = w.next[p - 1]
+        let y = w.next[q + lb]
+        w.next[q - 1] = INSIDE
+        w.next[q] = INSIDE
+        w.next[p] = rank
+        w.next[q + lb - 1] = rank
+        if x != EDGE {
+            let r = ranks.table.find(x, rank)
+            if r != NONE { sift_up(mut w.queue, ~((r.to_u64() << 32) | (p - ranks.lens[x.to_u64()].to_u64()))) }
+        }
+        if y != EDGE {
+            let r = ranks.table.find(rank, y)
+            if r != NONE { sift_up(mut w.queue, ~((r.to_u64() << 32) | p)) }
+        }
+    }
+    w.ids.clear()
+    let at: u64 = 1
+    while at <= n {
+        let id = w.next[at]
+        w.ids.push(id)
+        at += ranks.lens[id.to_u64()].to_u64()
+    }
+}
+
+/// Adds to a heap with the largest number on top.
+priv fn sift_up(mut heap: Vec<u64>, x: u64) {
+    let i = heap.len()
+    heap.push(x)
+    while i > 0 {
+        let up = (i - 1) / 2
+        let above = heap[up]
+        if above >= x { break }
+        heap[i] = above
+        i = up
+    }
+    heap[i] = x
+}
+
+/// Removes the largest number. The heap must not be empty.
+priv fn take_top(mut heap: Vec<u64>) -> u64 {
+    let top = heap[0]
+    let last = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    let n = heap.len()
+    if n == 0 { return top }
+    let i: u64 = 0
+    while true {
+        let c = i * 2 + 1
+        if c >= n { break }
+        if c + 1 < n && heap[c + 1] > heap[c] { c += 1 }
+        let below = heap[c]
+        if below <= last { break }
+        heap[i] = below
+        i = c
+    }
+    heap[i] = last
+    top
+}

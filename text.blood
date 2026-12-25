@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+
+/// UTF-8 and text as Python reads, shows and splits it.
+namespace minbpe
+
+@derive(Copy)
+priv enum Utf8 {
+    Good
+    BadStart
+    BadNext
+    Cut
+}
+
+@derive(Copy)
+priv struct Step {
+    /// The bytes of the character, or of the part of it that is right.
+    len: u64
+    state: Utf8
+}
+
+/// The character at `at`, or why there is none.
+priv fn utf8_step(d: [u8], at: u64) -> Step {
+    let b = d[at]
+    if b < 0x80 { return Step { len: 1, state: .Good } }
+    if b < 0xc2 || b > 0xf4 { return Step { len: 1, state: .BadStart } }
+    let want = scalar_len(b)
+    let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+    let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+    for i in 1..want {
+        if at + i >= d.len { return Step { len: i, state: .Cut } }
+        let c = d[at + i]
+        if c < lo || c > hi { return Step { len: i, state: .BadNext } }
+        lo = 0x80
+        hi = 0xbf
+    }
+    Step { len: want, state: .Good }
+}
+
+/// Fails as Python does when `d` is not UTF-8.
+pub fn check_utf8(d: [u8]) fails { Failed } {
+    let at: u64 = 0
+    while at < d.len {
+        if d[at] < 0x80 {
+            at += 1
+            continue
+        }
+        let s = utf8_step(d, at)
+        let reason = match s.state {
+            .Good => {
+                at += s.len
+                continue
+            }
+            .BadStart => "invalid start byte"
+            .BadNext => "invalid continuation byte"
+            .Cut => "unexpected end of data"
+        }
+        let what = if s.len == 1 {
+            let hex = ""
+            push_hex(mut hex, d[at].to_u32(), 2)
+            "byte 0x$hex in position $at"
+        } else { "bytes in position $at-${at + s.len - 1}" }
+        fail Failed { why: "UnicodeDecodeError: 'utf-8' codec can't decode $what: $reason" }
+    }
+}
+
+/// Moves the text of `raw` to `out`, with U+FFFD for what is not UTF-8. A character that is cut at the end stays in
+/// `raw`, unless this is the `last` call.
+pub fn take_text(mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes, last: bool) {
+    let d = raw.view_of()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < d.len {
+        if d[at] < 0x80 {
+            at += 1
+            continue
+        }
+        let s = utf8_step(d, at)
+        if s.state is .Good {
+            at += s.len
+            continue
+        }
+        if s.state is .Cut && !last { break }
+        out.push_bytes(d[from..at])
+        out.push_str("\u{fffd}")
+        at += s.len
+        from = at
+    }
+    out.push_bytes(d[from..at])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(d[at..])
+    raw.clear()
+    raw.push_bytes(rest.view_of())
+}
+
+priv fn hex_digit(x: u32) -> u8 { if x < 10 { x.to_u8() + '0' } else { x.to_u8() + 87 } }
+
+/// `x` in base 16 with at least `width` digits.
+priv fn push_hex(mut s: str, x: u32, width: u64) {
+    let digits: Vec<u8> = []
+    let rest = x
+    while rest > 0 || digits.len() < width {
+        digits.push(hex_digit(rest & 15))
+        rest = rest >> 4
+    }
+    digits.reverse()
+    s.push(std.text.from_utf8_lossy(digits))
+}
+
+/// `render_token` of the original: the token as text, with control characters escaped.
+priv fn push_rendered(mut out: std.bytes.Bytes, token: [u8]) {
+    let at: u64 = 0
+    while at < token.len {
+        let s = utf8_step(token, at)
+        if s.state is .Good {
+            let c = scalar(token, at)
+            if is_control(c) {
+                let hex = ""
+                push_hex(mut hex, c, 4)
+                out.push_str("\\u$hex")
+            } else { out.push_bytes(token[at..at + s.len]) }
+        } else { out.push_str("\u{fffd}") }
+        at += s.len
+    }
+}
+
+/// `repr` of a Python bytes object.
+pub fn push_bytes_repr(mut out: std.bytes.Bytes, token: [u8]) {
+    let single = false
+    let double = false
+    for b in token {
+        if b == '\'' { single = true }
+        if b == '"' { double = true }
+    }
+    let quote: u8 = if single && !double { '"' } else { '\'' }
+    out.push_byte('b')
+    out.push_byte(quote)
+    for b in token {
+        if b == quote || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32 || b >= 127 {
+            out.push_str("\\x")
+            out.push_byte(hex_digit(b.to_u32() >> 4))
+            out.push_byte(hex_digit(b.to_u32() & 15))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(quote)
+}
+
+/// Whether Python's `str.split` and `str.strip` take the character as white space.
+priv fn is_blank(c: u32) -> bool { (c >= 28 && c < 32) || c == 32 || (c >= 9 && c < 14) || (c >= 0x80 && class_of(c) == SPACE) }
+
+/// The words of a line, as `str.split` gives them.
+priv fn words(line: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < line.len {
+        let next = at + scalar_len(line[at])
+        if is_blank(scalar(line, at)) {
+            if at > from { out.push(Piece { from, to: at }) }
+            from = next
+        }
+        at = next
+    }
+    if at > from { out.push(Piece { from, to: at }) }
+    out
+}
+
+/// What is left after `str.strip`.
+priv fn stripped(line: [u8]) -> Piece {
+    let w = words(line)
+    if w.len() == 0 { return Piece { from: 0, to: 0 } }
+    Piece { from: w[0].from, to: w[w.len() - 1].to }
+}
+
+/// `int(word)` for a word without white space.
+pub fn number(word: [u8]) -> i64 fails { Failed } {
+    let digits = ""
+    let ok = word.len > 0
+    let last: u8 = '_'
+    for i in 0..word.len {
+        let b = word[i]
+        if i == 0 && (b == '-' || b == '+') {
+            if b == '-' { digits.push("-") }
+            continue
+        }
+        if b >= '0' && b <= '9' { digits.push(std.text.from_utf8_lossy(word[i..i + 1])) }
+        else if b != '_' || last == '_' { ok = false }
+        last = b
+    }
+    if ok && last != '_' {
+        if (try std.num.parse_i64(digits)).ok() is .Some(n) { return n }
+    }
+    fail Failed { why: "ValueError: invalid literal for int() with base 10: ${quoted(word)}" }
+}
+
+/// `repr` of a Python string.
+priv fn quoted(s: [u8]) -> str {
+    let single = false
+    let double = false
+    for b in s {
+        if b == '\'' { single = true }
+        if b == '"' { double = true }
+    }
+    let quote: u8 = if single && !double { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    let at: u64 = 0
+    while at < s.len {
+        let n = scalar_len(s[at])
+        let c = scalar(s, at)
+        let hex = ""
+        if c == quote.to_u32() || c == 92 {
+            out.push_byte('\\')
+            out.push_byte(s[at])
+        } else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if is_control(c) || (c != 32 && class_of(c) == SPACE) {
+            if c < 256 {
+                push_hex(mut hex, c, 2)
+                out.push_str("\\x$hex")
+            } else if c < 65536 {
+                push_hex(mut hex, c, 4)
+                out.push_str("\\u$hex")
+            } else {
+                push_hex(mut hex, c, 8)
+                out.push_str("\\U$hex")
+            }
+        } else { out.push_bytes(s[at..at + n]) }
+        at += n
+    }
+    out.push_byte(quote)
+    std.text.from_utf8_lossy(out.view_of())
+}

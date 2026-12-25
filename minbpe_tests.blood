@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+// The expected results come from minbpe itself. The first tests are its own, Copyright (c) 2024 Andrej.
+
+namespace minbpe
+
+priv fn trained(move t: Tokenizer, text: str, size: i64) -> Tokenizer fails { Failed } {
+    let log = std.bytes.Bytes.new()
+    t.train(std.bytes.of_str(text), size, false, mut log)?
+    t
+}
+
+priv fn why(t: Tokenizer, model: str) -> str {
+    let c = Tokenizer.basic()
+    if t.kind is .Regex { c = Tokenizer.regex(.None) ?? Tokenizer.basic() }
+    try {
+        c.read_model(model)?
+        "fine"
+    } catch { Failed { why } => why }
+}
+
+/// The pieces of `text`, with a bar between them.
+priv fn pieces(pattern: str, text: str) -> str fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    let d = std.bytes.of_str(text)
+    let s = splitter_of(pattern)?
+    each_piece(s, d) { p =>
+        if out.len() > 0 { out.push_byte('|') }
+        out.push_bytes(d.view_of()[p.from..p.to])
+    }?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+const SOME: str = "hello world!!!? (안녕하세요!) lol123 😉"
+
+test "encode and decode give the text back" {
+    for text in ["", "?", SOME] {
+        for t in [Tokenizer.basic(), Tokenizer.regex(.None)?] {
+            assert t.decode(t.encode(text, .NothingOrFail)?)? == text
+        }
+    }
+}
+
+test "the example of Wikipedia" {
+    for regex in [false, true] {
+        let t = trained(if regex { Tokenizer.regex(.None)? } else { Tokenizer.basic() }, "aaabdaaabac", 259)?
+        let ids = t.encode("aaabdaaabac", .NothingOrFail)?
+        assert ids == [258, 100, 258, 97, 99]
+        assert t.decode(ids)? == "aaabdaaabac"
+    }
+}
+
+test "the two patterns of the original" {
+    let text = "Hello'S world'll  12345 x\u{a0}y \n\n  z!?\r\n 'ſé٣٤\tq "
+    assert pieces(GPT4_SPLIT_PATTERN, text)? == "Hello|'S| world|'ll| | |123|45| x|\u{a0}y| \n\n| | z|!?\r\n| '|ſé|٣٤|\tq| "
+    assert pieces(GPT2_SPLIT_PATTERN, text)? == "Hello|'|S| world|'ll| | 12345| x|\u{a0}|y| \n\n | z|!?|\r\n| '|ſé|٣٤|\t|q| "
+    assert pieces(GPT4_SPLIT_PATTERN, "x'ſ")? == "x|'ſ"
+}
+
+test "other patterns" {
+    assert pieces(r"\w+|[^\w\s]", "ab 1é, x")? == "ab|1é|,|x"
+    assert pieces(r"\b\w", "ab cd")? == "a|c"
+    assert pieces(r"a*", "baac")? == "aa"
+    assert pieces(r"x(a)|b", "xab")? == "a"
+    // Letters that are newer than the tables of Blood's regex package.
+    assert pieces(r"\p{L}+", "1\u{16ea0}\u{16ebb}2")? == "\u{16ea0}\u{16ebb}"
+    let two = try { pieces("(a)(b)", "ab")? } catch { Failed { why } => why }
+    assert two == "AttributeError: 'tuple' object has no attribute 'encode'"
+    assert (try pieces("(", "a")) is .Err(_)
+}
+
+test "the files of save, and load" {
+    provide { std.sys.MemFs } {
+        let t = trained(Tokenizer.regex(.None)?, "the cat sat on the mat, the end. é\n", 266)?
+        t.register_special_tokens([Special { text: "<|e|>", id: 300 }])
+        t.save("g")?
+        assert std.sys.Fs.read_text("g.model")? == "minbpe v1\n$GPT4_SPLIT_PATTERN\n1\n<|e|> 300\n116 104\n256 101\n97 116\n32 257\n32 99\n260 258\n32 115\n262 258\n32 111\n264 110\n"
+        let vocab = std.sys.Fs.read_text("g.vocab")?
+        assert vocab.starts_with("[\\u0000] 0\n[\\u0001] 1\n")
+        assert vocab.contains("\n[~] 126\n[\\u007f] 127\n[\u{fffd}] 128\n")
+        assert vocab.ends_with("[�] 253\n[�] 254\n[�] 255\n[t][h] -> [th] 256\n[th][e] -> [the] 257\n[a][t] -> [at] 258\n[ ][the] -> [ the] 259\n[ ][c] -> [ c] 260\n[ c][at] -> [ cat] 261\n[ ][s] -> [ s] 262\n[ s][at] -> [ sat] 263\n[ ][o] -> [ o] 264\n[ o][n] -> [ on] 265\n")
+        let again = Tokenizer.regex(.None)?
+        again.load("g.model")?
+        let ids = again.encode("the cat<|e|> sat é", .All)?
+        assert ids == [257, 261, 300, 263, 32, 195, 169]
+        assert again.decode(ids)? == "the cat<|e|> sat é"
+        // Loaded special tokens are in the vocabulary file, those that were only registered are not.
+        again.save("h")?
+        assert std.sys.Fs.read_text("h.vocab")? == "$vocab[<|e|>] 300\n"
+        assert (try again.load("g.vocab")) is .Err(_)
+    }
+}
+
+test "special tokens" {
+    let t = Tokenizer.regex(.None)?
+    t.register_special_tokens([Special { text: "<a>", id: 1000 }, Special { text: "<a>b", id: 1001 }])
+    assert t.encode("<a>b", .All)? == [1000, 98]
+    assert t.encode("<a>b", .Only { tokens: ["<a>b"] })? == [1001]
+    assert t.encode("<a>", .Nothing)? == [60, 97, 62]
+    let none = try { t.encode("x<a>", .NothingOrFail)?
+        "encoded" } catch { Failed { why } => why }
+    assert none == "AssertionError"
+    assert t.decode([1001, 99])? == "<a>bc"
+}
+
+test "failures have Python's words" {
+    let basic = Tokenizer.basic()
+    let regex = Tokenizer.regex(.None)?
+    assert (try { basic.decode([256])? } catch { Failed { why } => why }) == "KeyError: 256"
+    assert (try { regex.decode([256])? } catch { Failed { why } => why }) == "ValueError: invalid token id: 256"
+    let short = try { let _ = trained(Tokenizer.basic(), "abab", 300)?
+        "trained" } catch { Failed { why } => why }
+    assert short == "ValueError: max() iterable argument is empty"
+    assert why(basic, "minbpe v2\n") == "AssertionError"
+    assert why(basic, "minbpe v1\n\n0\n97 98\n256 99") == "fine"
+    assert why(basic, "minbpe v1\r\n\r\n0\r\n9_7   +98\r\n") == "fine"
+    assert why(basic, "minbpe v1\n\nx\n") == "ValueError: invalid literal for int() with base 10: 'x'"
+    assert why(basic, "minbpe v1\n\n0\n97\n") == "ValueError: not enough values to unpack (expected 2, got 1)"
+    assert why(basic, "minbpe v1\n\n0\n97 256\n") == "KeyError: 256"
+    assert why(basic, "minbpe v1\n\n0\n-1 97\n") == "KeyError: -1"
+    let bad: Vec<u8> = [97, 0xe2, 0x82, 97]
+    let utf8 = try { check_utf8(bad)?
+        "good" } catch { Failed { why } => why }
+    assert utf8 == "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 1-2: invalid continuation byte"
+}
+
+test "bytes that are not UTF-8 are replaced as in Python, also at the end of a part" {
+    let raw = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let d: Vec<u8> = [97, 0xf0, 0x9f, 0x98, 0x89, 0xe2, 0x82, 0xff, 0xc3]
+    for b in d {
+        raw.push_byte(b)
+        take_text(mut raw, mut out, false)
+    }
+    take_text(mut raw, mut out, true)
+    assert out.to_str()? == "a😉\u{fffd}\u{fffd}\u{fffd}"
+}
+
+test "the queue for long pieces gives what the plain way gives" {
+    let text = ""
+    let x: u64 = 7
+    for _ in 0u64..3000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        text.push(if x % 7 < 3 { "a" } else if x % 7 < 5 { "b" } else { "ab" })
+    }
+    let t = trained(Tokenizer.basic(), text, 330)?
+    let fast = Work.new()
+    let slow = Work.new()
+    for b in std.bytes.of_str(text) {
+        fast.ids.push(b.to_u32())
+        slow.ids.push(b.to_u32())
+    }
+    merge_piece(t.ranks, mut fast)
+    t.ranks.ordered = false
+    merge_piece(t.ranks, mut slow)
+    assert fast.ids.len() < text.len() / 4
+    assert fast.ids == slow.ids
+}
+
+/// The bytes in reverse order, then four longer tokens.
+priv fn tiny_ranks() -> str {
+    let out = ""
+    let i: u64 = 0
+    for b in 0u64..256 {
+        let one: Vec<u8> = [(255 - b).to_u8()]
+        out.push("${std.enc.base64_str(one, .Standard)} $i\n")
+        i += 1
+    }
+    for t in ["ab", "abc", "dd", "abcdd"] {
+        out.push("${std.enc.base64_str(t, .Standard)} $i\n")
+        i += 1
+    }
+    out
+}
+
+test "GPT4Tokenizer finds the merges and the order of the bytes" {
+    provide { std.sys.MemFs } {
+        let t = Tokenizer.gpt4(tiny_ranks())?
+        assert t.encode("abcdd abd<|endoftext|>", .All)? == [259, 223, 256, 155, 100257]
+        assert t.decode([259, 223])? == "abcdd "
+        assert (try { t.decode([100257])? } catch { Failed { why } => why }) == "KeyError: 100257"
+        t.save_vocab("v")?
+        assert std.sys.Fs.read_text("v")?.ends_with("] 255\n[a][b] -> [ab] 256\n[ab][c] -> [abc] 257\n[d][d] -> [dd] 258\n[abc][dd] -> [abcdd] 259\n")
+        assert (try t.save("v")) is .Err(_)
+    }
+}
+
+test "numbers of a merge line and of a list" {
+    let at: u64 = 0
+    let d = "[1, -2]\n30"
+    assert next_id(d, mut at)? == .Some(1)
+    assert next_id(d, mut at)? == .Some(-2)
+    assert next_id(d, mut at)? == .Some(30)
+    assert next_id(d, mut at)? == .None
+    assert (try number("1__2")) is .Err(_)
+    assert number("-1_2")? == -12
+}
+
+test "options" {
+    let o = parse_options(["train", "-o", "m", "-n300", "--special=<a=b>=7", "-t", "regex", "f"])?
+    assert o.size == 300 && o.output == "m" && o.file == "f"
+    assert o.specials[0].text == "<a=b>" && o.specials[0].id == 7
+    for bad in ["encode", "nothing", "train", "encode -m a -t gpt4", "save -m a -o b c", "-v", "train -o a -n x"] {
+        assert (try parse_options(bad.split(" "))) is .Err(_)
+    }
+}
+
+test "text is read with the line ends of Python" {
+    assert lines_of(std.bytes.of_str("a\r\nb\rc\n\r\n\r\r\n")) == std.bytes.of_str("a\nb\nc\n\n\n\n")
+}

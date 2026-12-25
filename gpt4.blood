@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+// Follows minbpe's gpt4.py, Copyright (c) 2024 Andrej.
+
+/// GPT4Tokenizer: the vocabulary `cl100k_base`, which the original gets from the package tiktoken.
+namespace minbpe
+
+pub const RANKS_URL: str = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+/// The name of that file in tiktoken's cache: the SHA-1 of the address.
+priv const RANKS_NAME: str = "9b5ad71b2ce5302211f9c61530b329a4922fc6a4"
+priv const RANKS_SHA256: str = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+
+/// More tokens than any vocabulary of this kind has.
+priv const MOST_RANKS: i64 = 16_777_216
+
+/// The tokens of a `.tiktoken` file and their ranks, with a table to find them.
+priv struct RankFile {
+    bytes: Vec<u8>
+    spans: Vec<Span32>
+    ranks: Vec<u32>
+    slots: Vec<u32>
+}
+
+priv fn RankFile.token(f: RankFile, i: u64) -> [u8] { span_of(f.bytes, f.spans, i.to_u32()) }
+
+/// The rank of `token`, or NONE.
+priv fn RankFile.rank(f: RankFile, token: [u8]) -> u32 {
+    let mask = f.slots.len() - 1
+    let at = std.hash.wyhash(token, 0) & mask
+    while f.slots[at] != NONE {
+        let i = f.slots[at].to_u64()
+        if f.token(i) == token { return f.ranks[i] }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+priv fn read_ranks(d: [u8]) -> RankFile fails { Failed } {
+    let f = RankFile { bytes: Vec.with_capacity(d.len / 2), spans: [], ranks: [], slots: [] }
+    let at: u64 = 0
+    while at < d.len {
+        let line = next_line(d, mut at)
+        if line.len == 0 { continue }
+        let w = words(line)
+        if w.len() != 2 { fail Failed { why: "ValueError: a line of the vocabulary is not a token and a rank" } }
+        let token = try { std.enc.base64_decode_vec(line[w[0].from..w[0].to], .Standard)? } catch {
+            std.Malformed { .. } => fail Failed { why: "ValueError: a token of the vocabulary is not base64" }
+        }
+        let rank = number(line[w[1].from..w[1].to])?
+        if token.len() == 0 || rank < 0 || rank >= MOST_RANKS { fail Failed { why: "ValueError: bad token or rank in the vocabulary" } }
+        f.spans.push(Span32 { at: f.bytes.len().to_u32(), len: token.len().to_u32() })
+        f.bytes.push_bytes(token)
+        f.ranks.push(rank.to_u32())
+    }
+    let size: u64 = 1024
+    while size < f.ranks.len() * 2 { size *= 2 }
+    f.slots = Vec.filled(size, NONE)
+    for i in 0..f.ranks.len() {
+        let at = std.hash.wyhash(f.token(i), 0) & (size - 1)
+        while f.slots[at] != NONE { at = (at + 1) & (size - 1) }
+        f.slots[at] = i.to_u32()
+    }
+    f
+}
+
+/// The two parts that `token` was made of: a small run of byte-pair encoding that stops before its own rank.
+priv fn parts_of(f: RankFile, token: [u8], own: u32, mut cuts: Vec<u64>, mut next: Vec<u32>) -> Merge fails { Failed } {
+    cuts.clear()
+    next.clear()
+    for i in 0..token.len + 1 { cuts.push(i) }
+    for i in 0..token.len - 1 { next.push(f.rank(token[i..i + 2])) }
+    while true {
+        let best = NONE
+        let at: u64 = 0
+        for i in 0..next.len() {
+            if next[i] < best {
+                best = next[i]
+                at = i
+            }
+        }
+        if best >= own { break }
+        // Part `at` takes in the one after it.
+        let _ = cuts.try_remove(at + 1)
+        let _ = next.try_remove(at)
+        if at < next.len() { next[at] = f.rank(token[cuts[at]..cuts[at + 2]]) }
+        if at > 0 { next[at - 1] = f.rank(token[cuts[at - 1]..cuts[at + 1]]) }
+    }
+    if cuts.len() != 3 { fail Failed { why: "AssertionError" } }
+    let left = f.rank(token[0..cuts[1]])
+    let right = f.rank(token[cuts[1]..])
+    if left == NONE || right == NONE { fail Failed { why: "KeyError: a part of a token is not in the vocabulary" } }
+    Merge { left, right, id: own }
+}
+
+/// GPT4Tokenizer from the contents of a `.tiktoken` file.
+pub fn Tokenizer.gpt4(file: [u8]) -> Tokenizer fails { Failed } {
+    let f = read_ranks(file)?
+    let t = bare(.Gpt4, GPT4_SPLIT_PATTERN, .Gpt4)
+    // For some reason the ids of the single bytes are in another order.
+    let unshuffle: Vec<u32> = Vec.filled(256, NONE)
+    for b in 0u64..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        let id = f.rank(one)
+        if id >= 256 || unshuffle[id.to_u64()] != NONE { fail Failed { why: "KeyError: the single bytes are not the first 256 tokens" } }
+        t.shuffle.push(id)
+        unshuffle[id.to_u64()] = b.to_u32()
+    }
+    let merges: Vec<Merge> = Vec.with_capacity(f.ranks.len())
+    let cuts: Vec<u64> = []
+    let next: Vec<u32> = []
+    for i in 0..f.ranks.len() {
+        if f.spans[i].len == 1 { continue }
+        if f.ranks[i] < 256 { fail Failed { why: "ValueError: bad token or rank in the vocabulary" } }
+        merges.push(parts_of(f, f.token(i), f.ranks[i], mut cuts, mut next)?)
+    }
+    set_merges(mut t, merges, "")?
+    for b in mut t.vocab.bytes { b = unshuffle[b.to_u64()].to_u8() }
+    t.register_special_tokens([
+        Special { text: "<|endoftext|>", id: 100257 },
+        Special { text: "<|fim_prefix|>", id: 100258 },
+        Special { text: "<|fim_middle|>", id: 100259 },
+        Special { text: "<|fim_suffix|>", id: 100260 },
+        Special { text: "<|endofprompt|>", id: 100276 },
+    ])
+    t
+}
+
+/// The vocabulary file from tiktoken's cache, if it is the right one. This does not download it.
+pub fn cached_ranks() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "data-gym-cache")
+    if std.sys.Env.var("DATA_GYM_CACHE_DIR") is .Some(d) { dir = d.clone() }
+    if std.sys.Env.var("TIKTOKEN_CACHE_DIR") is .Some(d) { dir = d.clone() }
+    let path = std.path.join(dir, RANKS_NAME)
+    let d = try { read_file(path)? } catch {
+        Failed { .. } => fail Failed { why: "minbpe-blood: the GPT-4 vocabulary is not at $path. This port does not download it: get\n  $RANKS_URL\nand save it there, or name it with --ranks." }
+    }
+    let sum = ""
+    for b in std.crypto.sha256(d) { push_hex(mut sum, b.to_u32(), 2) }
+    if sum != RANKS_SHA256 { fail Failed { why: "minbpe-blood: $path is not the vocabulary cl100k_base (its SHA-256 is $sum)" } }
+    d
+}

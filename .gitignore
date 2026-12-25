@@ -1,0 +1,10 @@
+/.blood/
+/minbpe-blood
+/models/
+/target/
+.DS_Store
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

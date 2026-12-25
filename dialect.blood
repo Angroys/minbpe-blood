@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+
+/// From the pattern language of Python's `regex` module to that of Blood's `regex` package. Its classes are of an
+/// older Unicode version and its `\w` is another one, so the common classes are written out as ranges.
+namespace minbpe
+
+/// The general categories, in the order of the numbers in GENERAL_RUNS.
+priv const GENERAL_NAMES: str = "LuLlLtLmLoMnMcMeNdNlNoPcPdPsPePiPfPoSmScSkSoZsZlZpCcCfCsCoCn"
+
+priv const LAST_CHAR: u32 = 0x10ffff
+
+/// A bit for each general category that `name` stands for, or 0 if it is no such name.
+priv fn categories(name: str) -> u32 {
+    let mask: u32 = 0
+    // Python's module takes this for all letters.
+    if name == "L&" { return 31 }
+    if name.len() == 0 || name.len() > 2 { return 0 }
+    for i in 0u64..30 {
+        let same = (GENERAL_NAMES.byte(i * 2) | 32) == (name.byte(0) | 32)
+        if name.len() == 2 && (GENERAL_NAMES.byte(i * 2 + 1) | 32) != (name.byte(1) | 32) { same = false }
+        if same { mask = mask | (1u32 << i.to_u32()) }
+    }
+    mask
+}
+
+priv fn push_char(mut out: str, c: u32) {
+    let hex = ""
+    push_hex(mut hex, c, 1)
+    out.push("\\x{$hex}")
+}
+
+/// Adds the characters from `from` up to `to`, which is not one of them. Surrogates are not characters.
+priv fn push_range(mut out: str, from: u32, to: u32) {
+    if from < 0xd800 && to > 0xe000 {
+        push_range(mut out, from, 0xd800)
+        push_range(mut out, 0xe000, to)
+        return
+    }
+    if from >= to || (from >= 0xd800 && to <= 0xe000) { return }
+    let lo = if from >= 0xd800 && from < 0xe000 { 0xe000 } else { from }
+    let hi = if to > 0xd800 && to <= 0xe000 { 0xd800 } else { to }
+    push_char(mut out, lo)
+    if hi - lo > 1 {
+        out.push("-")
+        push_char(mut out, hi - 1)
+    }
+}
+
+/// The ranges, for the inside of a class, of the runs whose number is in `mask`.
+priv fn push_runs(mut out: str, runs: [u32], shift: u32, mask: u32) {
+    let from: Option<u32> = .None
+    for r in runs {
+        let c = r >> shift
+        let inside = (mask >> (r & ((1u32 << shift) - 1))) & 1 == 1
+        if inside && from.is_none() { from = .Some(c) }
+        if !inside {
+            if from is .Some(f) { push_range(mut out, f, c) }
+            from = .None
+        }
+    }
+    if from is .Some(f) { push_range(mut out, f, LAST_CHAR + 1) }
+}
+
+/// The pattern for Blood's package.
+priv fn translated(pattern: str) -> str {
+    let out = ""
+    let in_class = false
+    // Where a "]" would be an ordinary character.
+    let class_start: u64 = 0
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '\\' && i + 1 < pattern.len() {
+            let c = pattern.byte(i + 1)
+            let end = i + 1 + scalar_len(c)
+            let set = ""
+            match c {
+                'w' => push_runs(mut set, WORD_RUNS, 1, 2)
+                'W' => push_runs(mut set, WORD_RUNS, 1, 1)
+                'd' => push_runs(mut set, GENERAL_RUNS, 5, categories("Nd"))
+                'D' => push_runs(mut set, GENERAL_RUNS, 5, ~categories("Nd"))
+                // A word boundary, with the same idea of a word. In a class "\b" is a backspace.
+                'b' | 'B' => {
+                    if in_class { if c == 'b' { set = "\\x08" } } else {
+                        push_runs(mut set, WORD_RUNS, 1, 2)
+                        let edge = if c == 'b' { "(?:(?<=[$set])(?![$set])|(?<![$set])(?=[$set]))" }
+                            else { "(?:(?<=[$set])(?=[$set])|(?<![$set])(?![$set]))" }
+                        set = ""
+                        out.push(pattern[from..i])
+                        out.push(edge)
+                        from = end
+                    }
+                }
+                'p' | 'P' => {
+                    let to = end
+                    let name = ""
+                    if end < pattern.len() && pattern.byte(end) == '{' {
+                        to = pattern.find_from("}", end) ?? end
+                        if to > end {
+                            name = pattern[end + 1..to].clone()
+                            to += 1
+                        }
+                    } else if end < pattern.len() && pattern.byte(end) < 0x80 {
+                        to = end + 1
+                        name = pattern[end..to].clone()
+                    }
+                    let not = c == 'P'
+                    if name.starts_with("^") {
+                        not = !not
+                        name = name[1..].clone()
+                    }
+                    let mask = categories(name)
+                    if mask != 0 {
+                        push_runs(mut set, GENERAL_RUNS, 5, if not { ~mask } else { mask })
+                        end = to
+                    }
+                }
+                'Z' => {
+                    if !in_class {
+                        out.push(pattern[from..i])
+                        out.push("\\z")
+                        from = end
+                    }
+                }
+                _ => {}
+            }
+            if set.len() > 0 {
+                out.push(pattern[from..i])
+                out.push(if in_class { set } else { "[$set]" })
+                from = end
+            }
+            i = end
+            continue
+        }
+        if !in_class && b == '[' {
+            in_class = true
+            if i + 1 < pattern.len() && pattern.byte(i + 1) == '^' { i += 1 }
+            class_start = i + 1
+        } else if in_class && b == '[' && i + 1 < pattern.len() && pattern.byte(i + 1) == ':' {
+            i = (pattern.find_from(":]", i + 2) ?? i) + 1
+        } else if in_class && b == ']' && i > class_start { in_class = false }
+        i += 1
+    }
+    out.push(pattern[from..])
+    out
+}

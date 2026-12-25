@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT
+// Follows minbpe's base.py, basic.py and regex.py, Copyright (c) 2024 Andrej.
+
+namespace minbpe
+
+@derive(Copy, std.Eq)
+pub enum Kind { Basic, Regex, Gpt4 }
+
+pub struct Special {
+    pub text: str
+    pub id: i64
+}
+
+/// Which special tokens `encode` takes as such.
+pub enum Allowed {
+    All
+    Nothing
+    /// Fails when the text has one. The default.
+    NothingOrFail
+    Only { tokens: Vec<str> }
+}
+
+@derive(Copy)
+priv struct Span32 {
+    at: u32
+    len: u32
+}
+
+/// The bytes of every token.
+pub struct Vocab {
+    priv bytes: Vec<u8>
+    /// By id. A length of NONE is an id without a token.
+    priv spans: Vec<Span32>
+    /// Special tokens with ids past those.
+    priv extra: Vec<Special>
+}
+
+/// BasicTokenizer, RegexTokenizer and GPT4Tokenizer of the original in one type.
+pub struct Tokenizer {
+    pub kind: Kind
+    /// What `save` writes. `load` changes it but, as in the original, not the way text is split.
+    pub pattern: str
+    priv splitter: Splitter
+    pub merges: Vec<Merge>
+    pub specials: Vec<Special>
+    pub vocab: Vocab
+    priv ranks: Ranks
+    /// For BasicTokenizer: a bit for each two bytes that are next to each other in some token.
+    priv joined: Vec<u64>
+    /// For GPT4Tokenizer: the id of each byte.
+    priv shuffle: Vec<u32>
+}
+
+pub fn Tokenizer.basic() -> Tokenizer { bare(.Basic, "", .Gpt4) }
+
+/// With the GPT-4 pattern when `pattern` is none.
+pub fn Tokenizer.regex(pattern: Option<str>) -> Tokenizer fails { Failed } {
+    let p = pattern ?? GPT4_SPLIT_PATTERN
+    bare(.Regex, p, splitter_of(p)?)
+}
+
+priv fn bare(kind: Kind, pattern: str, move splitter: Splitter) -> Tokenizer {
+    let t = Tokenizer {
+        kind,
+        pattern: pattern.clone(),
+        splitter,
+        merges: [],
+        specials: [],
+        vocab: Vocab { bytes: [], spans: [], extra: [] },
+        ranks: Ranks { table: PairTable.new(), lens: [], ordered: true },
+        joined: [],
+        shuffle: [],
+    }
+    for i in 0u64..256 {
+        t.vocab.bytes.push(i.to_u8())
+        t.vocab.spans.push(Span32 { at: i.to_u32(), len: 1 })
+        t.ranks.lens.push(1)
+    }
+    if kind is .Basic { t.joined = Vec.filled(1024, 0) }
+    t
+}
+
+/// Makes `merges` the merges of `t` and builds its vocabulary. `missing` names an id that did not fit in a merge.
+priv fn set_merges(mut t: Tokenizer, move merges: Vec<Merge>, missing: str) fails { Failed } {
+    let top: u64 = 256
+    for m in merges { if m.id.to_u64() >= top { top = m.id.to_u64() + 1 } }
+    let v = Vocab { bytes: [], spans: Vec.with_capacity(top), extra: [] }
+    for i in 0u64..top {
+        if i < 256 { v.bytes.push(i.to_u8()) }
+        v.spans.push(Span32 { at: i.to_u32(), len: if i < 256 { 1 } else { NONE } })
+    }
+    let ranks = Ranks { table: PairTable.new(), lens: Vec.filled(top, 1), ordered: true }
+    let joined: Vec<u64> = if t.kind is .Basic { Vec.filled(1024, 0) } else { [] }
+    for m in merges {
+        for part in [m.left, m.right] {
+            if part >= v.spans.len().to_u32() || v.spans[part.to_u64()].len == NONE {
+                fail Failed { why: "KeyError: ${if part == NONE { missing } else { std.text.show(part) }}" }
+            }
+        }
+        let a = v.spans[m.left.to_u64()]
+        let b = v.spans[m.right.to_u64()]
+        let at = v.bytes.len()
+        let len = a.len.to_u64() + b.len.to_u64()
+        if at + len >= 0x8000_0000 { fail Failed { why: "MemoryError: the tokens of this model are too long" } }
+        copy_to_end(mut v.bytes, a.at.to_u64(), a.len.to_u64())
+        copy_to_end(mut v.bytes, b.at.to_u64(), b.len.to_u64())
+        v.spans[m.id.to_u64()] = Span32 { at: at.to_u32(), len: len.to_u32() }
+        ranks.table.put(m.left, m.right, m.id)
+        ranks.lens[m.id.to_u64()] = len.to_u32()
+        if m.left >= m.id || m.right >= m.id { ranks.ordered = false }
+        if t.kind is .Basic {
+            let k = v.bytes[at + a.len.to_u64() - 1].to_u64() * 256 + v.bytes[at + a.len.to_u64()].to_u64()
+            joined[k / 64] = joined[k / 64] | (1u64 << (k % 64))
+        }
+    }
+    t.vocab = v
+    t.ranks = ranks
+    t.joined = joined
+    t.merges = merges
+}
+
+priv fn copy_to_end(mut v: Vec<u8>, from: u64, count: u64) {
+    for i in from..from + count {
+        let b = v[i]
+        v.push(b)
+    }
+}
+
+/// Learns a vocabulary of `size` tokens from `text`. When `verbose`, `log` gets the lines that the original prints.
+/// Fails, as the original does, when no pair is left to merge.
+pub fn Tokenizer.train(mut t: Tokenizer, move text: Vec<u8>, size: i64, verbose: bool, mut log: std.bytes.Bytes) fails { Failed } {
+    if t.kind is .Gpt4 { fail Failed { why: "NotImplementedError" } }
+    if size < 256 { fail Failed { why: "AssertionError" } }
+    let wanted = (size - 256).to_u64()
+    let cells = if t.kind is .Basic { cells_of(text) } else { cells_of_pieces(t.splitter, text)? }
+    let got = learn(cells, wanted)
+    let learned = bare(t.kind, "", .Gpt4)
+    set_merges(mut learned, got.merges, "")?
+    if verbose {
+        for i in 0..learned.merges.len() {
+            let m = learned.merges[i]
+            log.push_str("merge ${i + 1}/$wanted: (${m.left}, ${m.right}) -> ${m.id} (")
+            push_bytes_repr(mut log, learned.token(m.id.to_i64())?)
+            log.push_str(") had ${got.counts[i]} occurrences\n")
+        }
+    }
+    if got.ran_out { fail Failed { why: "ValueError: max() iterable argument is empty" } }
+    t.merges = learned.merges
+    t.vocab = learned.vocab
+    t.ranks = learned.ranks
+    t.joined = learned.joined
+}
+
+/// The pieces of the text, each once, in the order they first appear, with how often they are there.
+priv fn cells_of_pieces(s: Splitter, text: [u8]) -> Cells fails { Failed } {
+    if text.len >= 0xffff_0000 { fail Failed { why: "MemoryError: the text is too long" } }
+    let c = Cells { ids: [EDGE], weights: [0] }
+    // Where each different piece starts in `c`, found by its hash.
+    let slots: Vec<u32> = Vec.filled(1024, NONE)
+    let known: u64 = 0
+    each_piece(s, text) { p =>
+        let piece = text[p.from..p.to]
+        if piece.len > 1 {
+            let at = find_cells(c, slots, piece)
+            if slots[at] != NONE {
+                let from = slots[at].to_u64()
+                for i in from..from + piece.len { c.weights[i] += 1 }
+            } else {
+                slots[at] = c.ids.len().to_u32()
+                known += 1
+                for b in piece {
+                    c.ids.push(b.to_u32())
+                    c.weights.push(1)
+                }
+                c.ids.push(EDGE)
+                c.weights.push(0)
+                if known * 2 > slots.len() { slots = more_slots(c, slots) }
+            }
+        }
+    }?
+    c
+}
+
+/// The slot of `piece`, or the empty one where it belongs.
+priv fn find_cells(c: Cells, slots: Vec<u32>, piece: [u8]) -> u64 {
+    let mask = slots.len() - 1
+    let at = std.hash.wyhash(piece, 0) & mask
+    while slots[at] != NONE {
+        let from = slots[at].to_u64()
+        let i: u64 = 0
+        while i < piece.len && c.ids[from + i] == piece[i].to_u32() { i += 1 }
+        if i == piece.len && c.ids[from + i] == EDGE { break }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+priv fn more_slots(c: Cells, old: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(old.len() * 2, NONE)
+    let piece: Vec<u8> = []
+    for from in old {
+        if from == NONE { continue }
+        piece.clear()
+        let i = from.to_u64()
+        while c.ids[i] != EDGE {
+            piece.push(c.ids[i].to_u8())
+            i += 1
+        }
+        out[find_cells(c, out, piece)] = from
+    }
+    out
+}
+
+/// Sets the special tokens. A later one with the same text replaces the id.
+pub fn Tokenizer.register_special_tokens(mut t: Tokenizer, specials: Vec<Special>) {
+    t.specials = []
+    for s in specials { put_special(mut t.specials, s.text, s.id) }
+}
+
+priv fn put_special(mut list: Vec<Special>, text: str, id: i64) {
+    for i in 0..list.len() {
+        if list[i].text == text {
+            list[i].id = id
+            return
+        }
+    }
+    list.push(Special { text: text.clone(), id })
+}
+
+/// The bytes of token `id`.
+pub fn Tokenizer.token(t: Tokenizer, id: i64) -> [u8] fails { Failed } {
+    if id >= 0 && id.to_u64() < t.vocab.spans.len() {
+        let s = t.vocab.spans[id.to_u64()]
+        if s.len != NONE { return t.vocab.bytes.view_of()[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()] }
+    }
+    let i = t.vocab.extra.len()
+    while i > 0 {
+        i -= 1
+        if t.vocab.extra[i].id == id { return t.vocab.extra[i].text }
+    }
+    if t.kind is .Regex {
+        i = t.specials.len()
+        while i > 0 {
+            i -= 1
+            if t.specials[i].id == id { return t.specials[i].text }
+        }
+        fail Failed { why: "ValueError: invalid token id: $id" }
+    }
+    fail Failed { why: "KeyError: $id" }
+}
+
+/// `decode`: the text of `ids`.
+pub fn Tokenizer.decode(t: Tokenizer, ids: Vec<i64>) -> str fails { Failed } {
+    let raw = std.bytes.Bytes.new()
+    for id in ids { raw.push_bytes(t.token(id)?) }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// `encode`: calls `emit` with each token id. BasicTokenizer has no special tokens, so there `allowed` does nothing.
+pub fn Tokenizer.encode_each(t: Tokenizer, text: [u8], allowed: Allowed, emit: |i64| -> () fails E) fails { E, Failed } {
+    let w = Work.new()
+    if t.kind is .Basic {
+        ordinary(t, text, mut w, emit)?
+        return
+    }
+    let special: Vec<Special> = []
+    match allowed {
+        .All => { for s in t.specials { special.push(Special { text: s.text.clone(), id: s.id }) } }
+        .Nothing => {}
+        .NothingOrFail => {
+            for s in t.specials { if find_text(text, s.text) { fail Failed { why: "AssertionError" } } }
+        }
+        .Only { tokens } => {
+            for s in t.specials { if tokens.contains(s.text) { special.push(Special { text: s.text.clone(), id: s.id }) } }
+        }
+    }
+    let starts: Vec<bool> = Vec.filled(256, false)
+    for s in special { if s.text.len() > 0 { starts[s.text.byte(0).to_u64()] = true } }
+    let from: u64 = 0
+    let at: u64 = 0
+    if special.len() > 0 {
+        while at < text.len {
+            if starts[text[at].to_u64()] {
+                let hit = NONE.to_u64()
+                for i in 0..special.len() {
+                    if special[i].text.len() > 0 && has_at(text, at, special[i].text) {
+                        hit = i
+                        break
+                    }
+                }
+                if hit < special.len() {
+                    ordinary(t, text[from..at], mut w, emit)?
+                    emit(special[hit].id)?
+                    at += special[hit].text.len()
+                    from = at
+                    continue
+                }
+            }
+            at += 1
+        }
+    }
+    ordinary(t, text[from..], mut w, emit)?
+}
+
+priv fn has_at(text: [u8], at: u64, token: [u8]) -> bool {
+    if at + token.len > text.len { return false }
+    for i in 0..token.len { if text[at + i] != token[i] { return false } }
+    true
+}
+
+priv fn find_text(text: [u8], token: [u8]) -> bool {
+    if token.len == 0 { return true }
+    let at: u64 = 0
+    while at < text.len {
+        at = std.bytes.find_byte(text, at, text.len, token[0])
+        if at >= text.len { return false }
+        if has_at(text, at, token) { return true }
+        at += 1
+    }
+    false
+}
+
+/// `encode_ordinary`: without special tokens.
+priv fn ordinary(t: Tokenizer, text: [u8], mut w: Work, emit: |i64| -> () fails E) fails { E, Failed } {
+    if t.kind is .Basic {
+        // No token goes over a place where its two bytes are never together, so each part can be merged alone.
+        let from: u64 = 0
+        for at in 1..text.len + 1 {
+            if at < text.len {
+                let k = text[at - 1].to_u64() * 256 + text[at].to_u64()
+                if (t.joined[k / 64] >> (k % 64)) & 1 == 1 { continue }
+            }
+            if from < text.len { piece_ids(t, text[from..at], mut w, emit)? }
+            from = at
+        }
+        return
+    }
+    each_piece(t.splitter, text) { p => piece_ids(t, text[p.from..p.to], mut w, emit)? }?
+}
+
+@inline priv fn piece_ids(t: Tokenizer, piece: [u8], mut w: Work, emit: |i64| -> () fails E) fails E {
+    w.ids.clear()
+    if t.kind is .Gpt4 { for b in piece { w.ids.push(t.shuffle[b.to_u64()]) } }
+    else { for b in piece { w.ids.push(b.to_u32()) } }
+    merge_piece(t.ranks, mut w)
+    for id in w.ids { emit(id.to_i64())? }
+}
+
+/// `encode` into a list.
+pub fn Tokenizer.encode(t: Tokenizer, text: str, allowed: Allowed) -> Vec<i64> fails { Failed } {
+    let out: Vec<i64> = []
+    t.encode_each(text, allowed) { id => out.push(id) }?
+    out
+}
