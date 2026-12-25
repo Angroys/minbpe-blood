@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+// Without a command this does what minbpe's train.py does, Copyright (c) 2024 Andrej.
+
+/// Byte-pair encoding for language models: learns a vocabulary, turns text into token ids and back.
+namespace minbpe
+
+const VERSION: str = "minbpe-blood 0.1.0"
+
+const HELP: str = """
+usage: minbpe-blood                                   what train.py does: learn 512 tokens from
+                                                      tests/taylorswift.txt and save them in models/
+       minbpe-blood train -o PREFIX [options] [FILE]  learn a vocabulary, write PREFIX.model and PREFIX.vocab
+       minbpe-blood encode -m MODEL [options] [FILE]  text to token ids
+       minbpe-blood decode -m MODEL [options] [FILE]  token ids to text
+       minbpe-blood save -m MODEL -o PREFIX           load a model and save it again
+       minbpe-blood save-vocab -o FILE                write the tokens of GPT-4 for people to read
+
+FILE is standard input when it is left out or "-".
+
+options:
+  -t, --type TYPE            basic, regex (the default) or gpt4 (encode, decode and save-vocab, without -m)
+  -m, --model FILE           a .model file, of this tool or of minbpe
+  -o, --output PATH          where to write
+  -n, --vocab-size N         tokens to learn, with the 256 single bytes (default 512)
+  -s, --special TOKEN=ID     train: add a special token (can be repeated)
+  -v, --verbose              train: print each merge
+  -p, --pattern REGEX        split text with this pattern instead of GPT-4's. As in the original, a model
+                             keeps its pattern but does not use it: give it again to encode
+      --gpt2                 split text with GPT-2's pattern
+  -a, --allowed-special WHICH
+                             encode: all, none or none_raise (the default: fail when there is one)
+      --allow TOKEN          encode: take only this special token as such (can be repeated)
+      --ranks FILE           gpt4: the file cl100k_base.tiktoken, instead of the one in tiktoken's cache
+  -h, --help                 show this and stop
+  -V, --version              show the version and stop
+"""
+
+priv struct Options {
+    command: str = ""
+    kind: Kind = Kind.Regex
+    model: str = ""
+    output: str = ""
+    size: i64 = 512
+    specials: Vec<Special> = []
+    verbose: bool = false
+    pattern: Option<str> = Option.None
+    allowed: str = "none_raise"
+    allow: Vec<str> = []
+    ranks: str = ""
+    file: str = "-"
+    show: str = ""
+}
+
+/// Why the command line makes no sense.
+priv struct Misuse { why: str }
+
+priv const VALUED: [str; 9] = ["type", "model", "output", "vocab-size", "special", "pattern", "allowed-special", "allow", "ranks"]
+
+priv fn parse_options(args: Vec<str>) -> Options fails { Misuse } {
+    let o = Options {}
+    let files: u64 = 0
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || a == "-" || !a.starts_with("-") {
+            if o.command == "" { o.command = a } else {
+                files += 1
+                o.file = a
+            }
+            continue
+        }
+        if a == "--" {
+            plain = true
+            continue
+        }
+        let name = a.clone()
+        let given: Option<str> = .None
+        if a.starts_with("--") {
+            name = a[2..].clone()
+            let at = name.find("=") ?? 0
+            if at > 0 {
+                given = .Some(name[at + 1..].clone())
+                name = name[0..at].clone()
+            }
+        } else {
+            if a.len() > 2 && a.is_char_boundary(2) { given = .Some(a[2..].clone()) }
+            name = match a.byte(1) {
+                't' => "type"
+                'm' => "model"
+                'o' => "output"
+                'n' => "vocab-size"
+                's' => "special"
+                'p' => "pattern"
+                'a' => "allowed-special"
+                'v' => "verbose"
+                'h' => "help"
+                'V' => "version"
+                _ => fail Misuse { why: "unknown option $a" }
+            }
+        }
+        let valued = false
+        for v in VALUED { if v == name { valued = true } }
+        if !valued {
+            if given.is_some() { fail Misuse { why: "--$name takes no value" } }
+            match name {
+                "verbose" => { o.verbose = true }
+                "gpt2" => { o.pattern = .Some(GPT2_SPLIT_PATTERN) }
+                "help" => { o.show = HELP }
+                "version" => { o.show = VERSION }
+                _ => fail Misuse { why: "unknown option $a" }
+            }
+            continue
+        }
+        if given.is_none() {
+            if i == args.len() { fail Misuse { why: "--$name needs a value" } }
+            given = .Some(args[i].clone())
+            i += 1
+        }
+        set_value(mut o, name, given ?? "")?
+    }
+    if o.show.len() > 0 { return o }
+    let known = match o.command { "" | "train" | "encode" | "decode" | "save" | "save-vocab" => true, _ => false }
+    if !known { fail Misuse { why: "unknown command ${o.command}" } }
+    if o.command == "" && args.len() > 0 { fail Misuse { why: "a command is needed: train, encode, decode, save or save-vocab" } }
+    if files > 1 || (files > 0 && (o.command == "save" || o.command == "save-vocab")) { fail Misuse { why: "too many files" } }
+    if o.command == "save-vocab" { o.kind = .Gpt4 }
+    let makes = o.command == "train" || o.command == "save" || o.command == "save-vocab"
+    if makes && o.output == "" { fail Misuse { why: "${o.command} needs -o" } }
+    let reads = o.command == "encode" || o.command == "decode" || o.command == "save"
+    if reads && !(o.kind is .Gpt4) && o.model == "" { fail Misuse { why: "${o.command} needs -m" } }
+    if o.kind is .Gpt4 && o.model != "" { fail Misuse { why: "-m does not go with the type gpt4" } }
+    if !(o.kind is .Regex) && o.pattern.is_some() { fail Misuse { why: "a pattern only goes with the type regex" } }
+    if o.kind is .Basic && (o.specials.len() > 0 || o.allow.len() > 0) { fail Misuse { why: "the type basic has no special tokens" } }
+    o
+}
+
+priv fn set_value(mut o: Options, name: str, v: str) fails { Misuse } {
+    match name {
+        "type" => {
+            o.kind = match v {
+                "basic" => .Basic
+                "regex" => .Regex
+                "gpt4" => .Gpt4
+                _ => fail Misuse { why: "the type is basic, regex or gpt4, not $v" }
+            }
+        }
+        "model" => { o.model = v.clone() }
+        "output" => { o.output = v.clone() }
+        "vocab-size" => { o.size = try { number(v)? } catch { Failed { .. } => fail Misuse { why: "--vocab-size needs a number" } } }
+        "special" => {
+            // The last "=" ends the token, which can have others.
+            let at = v.len()
+            while at > 0 && v.byte(at - 1) != '=' { at -= 1 }
+            if at < 2 { fail Misuse { why: "--special needs TOKEN=ID" } }
+            let id = try { number(v[at..])? } catch { Failed { .. } => fail Misuse { why: "--special needs TOKEN=ID, with a number" } }
+            o.specials.push(Special { text: v[0..at - 1].clone(), id })
+        }
+        "pattern" => { o.pattern = .Some(v.clone()) }
+        "allowed-special" => {
+            if v != "all" && v != "none" && v != "none_raise" { fail Misuse { why: "--allowed-special is all, none or none_raise, not $v" } }
+            o.allowed = v.clone()
+        }
+        "allow" => { o.allow.push(v.clone()) }
+        _ => { o.ranks = v.clone() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let o = try { parse_options(std.os.args())? } catch {
+            Misuse { why } => {
+                std.sys.Stdio.eprintln("minbpe-blood: $why (see minbpe-blood --help)")
+                return 2
+            }
+        }
+        try {
+            if o.show.len() > 0 { std.sys.Stdio.write_out("${o.show}\n")? } else { run(o)? }
+            0
+        } catch {
+            Failed { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .BrokenPipe) { std.sys.Stdio.eprintln("minbpe-blood: ${kind.message()}") }
+                1
+            }
+        }
+    }
+}
+
+priv fn run(o: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    if o.command == "" {
+        demo()?
+        return
+    }
+    let t = if o.kind is .Gpt4 { Tokenizer.gpt4(if o.ranks == "" { cached_ranks()? } else { read_file(o.ranks)? })? }
+        else if o.kind is .Basic { Tokenizer.basic() }
+        else { Tokenizer.regex(o.pattern)? }
+    if o.model != "" { t.load(o.model)? }
+    match o.command {
+        "train" => {
+            train_on(mut t, input(o.file)?, o.size, o.verbose)?
+            t.register_special_tokens(o.specials)
+            t.save(o.output)?
+        }
+        "encode" => encode_out(t, input(o.file)?, o)?
+        "decode" => decode_out(t, input(o.file)?)?
+        "save" => t.save(o.output)?
+        _ => t.save_vocab(o.output)?
+    }
+}
+
+/// The file or standard input.
+priv fn input(file: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    if file == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } else { read_file(file)? }
+}
+
+/// Trains, and prints the merges even when it stops early.
+priv fn train_on(mut t: Tokenizer, move text: Vec<u8>, size: i64, verbose: bool) needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    check_utf8(text)?
+    let log = std.bytes.Bytes.new()
+    try { t.train(text, size, verbose, mut log)? } catch {
+        Failed { why } => {
+            std.sys.Stdio.write_out(log.view_of())?
+            fail Failed { why }
+        }
+    }
+    std.sys.Stdio.write_out(log.view_of())?
+}
+
+/// train.py: both tokenizers, 512 tokens, on the text that comes with the original.
+priv fn demo() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let text = lines_of(read_file("tests/taylorswift.txt")?)
+    try { std.sys.Fs.make_dir_all("models")? } catch { std.sys.IoError { kind, path } => fail io_failure(std.sys.IoError { kind, path }) }
+    let timer = std.time.Timer.start()
+    let basic = Tokenizer.basic()
+    train_on(mut basic, text.clone(), 512, true)?
+    basic.save("models/basic")?
+    let split = Tokenizer.regex(.None)?
+    train_on(mut split, text, 512, true)?
+    split.save("models/regex")?
+    let hundredths = (timer.elapsed_ns() + 5_000_000) / 10_000_000
+    let rest = hundredths % 100
+    std.sys.Stdio.write_out("Training took ${hundredths / 100}.${rest / 10}${rest % 10} seconds\n")?
+}
+
+/// Text as Python's `open` reads it: "\r\n" and "\r" become "\n".
+priv fn lines_of(move d: Vec<u8>) -> Vec<u8> {
+    let k: u64 = 0
+    let after_return = false
+    for i in 0..d.len() {
+        let b = d[i]
+        let second = b == '\n' && after_return
+        after_return = b == '\r'
+        if second { continue }
+        d[k] = if b == '\r' { '\n' } else { b }
+        k += 1
+    }
+    d.truncate(k)
+    d
+}
+
+/// Prints the ids as Python prints a list.
+priv fn encode_out(t: Tokenizer, text: Vec<u8>, o: Options) needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    check_utf8(text)?
+    let allowed: Allowed = if o.allow.len() > 0 { .Only { tokens: o.allow.clone() } }
+        else if o.allowed == "all" { .All }
+        else if o.allowed == "none" { .Nothing }
+        else { .NothingOrFail }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    t.encode_each(text, allowed) { id =>
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_i64(id)
+        if out.len() >= CHUNK {
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+        }
+    }?
+    out.push_str("]\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+/// The next number of a list like "[1, 2]" or "1 2", or nothing at its end.
+priv fn next_id(d: [u8], mut at: u64) -> Option<i64> fails { Failed } {
+    while at < d.len && (d[at] == ' ' || d[at] == ',' || d[at] == '[' || d[at] == ']' || (d[at] >= 9 && d[at] <= 13)) { at += 1 }
+    if at >= d.len { return .None }
+    let from = at
+    while at < d.len && (d[at] == '-' || (d[at] >= '0' && d[at] <= '9')) { at += 1 }
+    if at == from { fail Failed { why: "minbpe-blood: the token ids are not a list of numbers (byte $at)" } }
+    .Some(number(d[from..at])?)
+}
+
+priv fn decode_out(t: Tokenizer, ids: Vec<u8>) needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let d = ids.view_of()
+    // First see that all are right, so that nothing is written if one is not.
+    let at: u64 = 0
+    while next_id(d, mut at)? is .Some(id) { let _ = t.token(id)? }
+    let raw = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    at = 0
+    while next_id(d, mut at)? is .Some(id) {
+        raw.push_bytes(t.token(id)?)
+        if raw.len() >= CHUNK {
+            take_text(mut raw, mut out, false)
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+        }
+    }
+    take_text(mut raw, mut out, true)
+    std.sys.Stdio.write_out(out.view_of())?
+}

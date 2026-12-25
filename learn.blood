@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+// The result is that of train() in minbpe's basic.py and regex.py, Copyright (c) 2024 Andrej.
+
+namespace minbpe
+
+/// Two tokens that become a new one.
+@derive(Copy, std.Eq)
+pub struct Merge {
+    pub left: u32
+    pub right: u32
+    pub id: u32
+}
+
+pub struct Learned {
+    pub merges: Vec<Merge>
+    /// How often each merged pair was there.
+    pub counts: Vec<u64>
+    /// There was no pair left before enough were merged.
+    pub ran_out: bool
+}
+
+/// The text to learn from: a cell for each byte, with an edge before, between and after the pieces.
+pub struct Cells {
+    priv ids: Vec<u32>
+    /// How often the piece of each cell is there. Empty when all are there once.
+    priv weights: Vec<u32>
+}
+
+/// Two tokens next to each other somewhere in the text.
+@derive(Copy)
+priv struct Pair {
+    left: u32
+    right: u32
+    /// How often they are there now, counted as the original does: "aaa" has "aa" twice.
+    count: u32
+    /// The first and the last of their places.
+    first: u32
+    last: u32
+}
+
+/// The state of a run. A place is the first cell of the left token of a pair. The places of each pair are a list
+/// from left to right, linked in both directions through `next` and `prev`.
+priv struct Run {
+    cells: Cells
+    next: Vec<u32>
+    prev: Vec<u32>
+    lens: Vec<u32>
+    pairs: Vec<Pair>
+    /// Where each pair is in `pairs`.
+    table: PairTable
+    heap: Vec<Entry>
+    /// How many of `pairs` are no longer there.
+    dead: u64
+}
+
+/// The text as one piece.
+pub fn cells_of(move text: Vec<u8>) -> Cells {
+    let ids: Vec<u32> = Vec.with_capacity(text.len() + 2)
+    ids.push(EDGE)
+    for b in text { ids.push(b.to_u32()) }
+    ids.push(EDGE)
+    Cells { ids, weights: [] }
+}
+
+/// The most frequent pair first, and of those the one that comes first in the text, which is the order of a
+/// Python dictionary filled from left to right.
+@inline priv fn order_key(p: Pair) -> u64 { (p.count.to_u64() << 32) | (~p.first).to_u64() }
+
+/// Learns `wanted` merges. Rather than counting all pairs again for each merge, it keeps the places of every pair
+/// and corrects those next to each merge.
+pub fn learn(move cells: Cells, wanted: u64) -> Learned {
+    let n = cells.ids.len()
+    let r = Run {
+        cells,
+        next: Vec.filled(n, NONE),
+        prev: Vec.filled(n, NONE),
+        lens: Vec.filled(256, 1),
+        pairs: [],
+        table: PairTable.new(),
+        heap: [],
+        dead: 0,
+    }
+    first_pairs(mut r)
+    let out = Learned { merges: [], counts: [], ran_out: false }
+    while out.merges.len() < wanted {
+        let best = next_best(mut r)
+        if best == NONE {
+            out.ran_out = true
+            break
+        }
+        let i = best.to_u64()
+        let chosen = r.pairs[i]
+        let id = r.lens.len().to_u32()
+        let known = r.pairs.len()
+        out.merges.push(Merge { left: chosen.left, right: chosen.right, id })
+        out.counts.push(chosen.count.to_u64())
+        r.lens.push(r.lens[chosen.left.to_u64()] + r.lens[chosen.right.to_u64()])
+        // Each join takes at least its own place out of the list.
+        while r.pairs[i].first != NONE { join(mut r, r.pairs[i].first.to_u64(), i, id) }
+        for k in known..r.pairs.len() { if r.pairs[k].count > 0 { heap_add(mut r.heap, Entry { key: order_key(r.pairs[k]), pair: k.to_u32() }) } }
+        if r.dead > 4096 && r.dead * 4 > r.pairs.len() { drop_dead(mut r) }
+    }
+    out
+}
+
+/// Finds all pairs of bytes.
+priv fn first_pairs(mut r: Run) {
+    let index: Vec<u32> = Vec.filled(65536, NONE)
+    for at in 1..r.cells.ids.len() {
+        let a = r.cells.ids[at - 1]
+        let b = r.cells.ids[at]
+        if a == EDGE || b == EDGE { continue }
+        let k = (a * 256 + b).to_u64()
+        if index[k] == NONE { index[k] = new_pair(mut r, a, b) }
+        add_place(mut r, index[k].to_u64(), at - 1, weight_at(r, at - 1))
+    }
+    for i in 0..r.pairs.len() { heap_add(mut r.heap, Entry { key: order_key(r.pairs[i]), pair: i.to_u32() }) }
+}
+
+@inline priv fn weight_at(r: Run, at: u64) -> u32 { if r.cells.weights.len() == 0 { 1 } else { r.cells.weights[at] } }
+
+priv fn new_pair(mut r: Run, left: u32, right: u32) -> u32 {
+    let i = r.pairs.len().to_u32()
+    r.table.put(left, right, i)
+    r.pairs.push(Pair { left, right, count: 0, first: NONE, last: NONE })
+    i
+}
+
+/// Adds a place to pair `i`, right of those it has.
+@inline priv fn add_place(mut r: Run, i: u64, at: u64, weight: u32) {
+    let last = r.pairs[i].last
+    r.next[at] = NONE
+    r.prev[at] = last
+    if last == NONE { r.pairs[i].first = at.to_u32() } else { r.next[last.to_u64()] = at.to_u32() }
+    r.pairs[i].last = at.to_u32()
+    r.pairs[i].count += weight
+}
+
+/// Takes a place from pair `i`.
+@inline priv fn drop_place(mut r: Run, i: u64, at: u64, weight: u32) {
+    let next = r.next[at]
+    let prev = r.prev[at]
+    if prev == NONE { r.pairs[i].first = next } else { r.next[prev.to_u64()] = next }
+    if next == NONE { r.pairs[i].last = prev } else { r.prev[next.to_u64()] = prev }
+    r.pairs[i].count -= weight
+    if r.pairs[i].first == NONE { r.dead += 1 }
+}
+
+/// The pair to merge now. Counts only go down and first places only go up, so an entry of the heap can be too good
+/// but never too bad: when it is not what it was, it goes back with its true value.
+priv fn next_best(mut r: Run) -> u32 {
+    while r.heap.len() > 0 {
+        let top = r.heap[0]
+        let p = r.pairs[top.pair.to_u64()]
+        heap_pop(mut r.heap)
+        if p.count == 0 { continue }
+        let key = order_key(p)
+        if key == top.key { return top.pair }
+        heap_add(mut r.heap, Entry { key, pair: top.pair })
+    }
+    NONE
+}
+
+/// Makes pair `i` at `p` one token.
+///
+/// A round goes from left to right and a new pair always has the new token, so its places are added in order.
+priv fn join(mut r: Run, p: u64, i: u64, id: u32) {
+    let left = r.pairs[i].left
+    let right = r.pairs[i].right
+    let weight = weight_at(r, p)
+    let q = p + r.lens[left.to_u64()].to_u64()
+    let end = q + r.lens[right.to_u64()].to_u64()
+    let before = r.cells.ids[p - 1]
+    let after = r.cells.ids[end]
+    drop_place(mut r, i, p, weight)
+    if after != EDGE {
+        let old = r.table.find(right, after).to_u64()
+        drop_place(mut r, old, q, weight)
+    }
+    r.cells.ids[q - 1] = INSIDE
+    r.cells.ids[q] = INSIDE
+    r.cells.ids[p] = id
+    r.cells.ids[end - 1] = id
+    if before != EDGE {
+        let at = p - r.lens[before.to_u64()].to_u64()
+        let old = r.table.find(before, left).to_u64()
+        drop_place(mut r, old, at, weight)
+        add_place(mut r, pair_index(mut r, before, id), at, weight)
+    }
+    if after != EDGE { add_place(mut r, pair_index(mut r, id, after), p, weight) }
+}
+
+priv fn pair_index(mut r: Run, left: u32, right: u32) -> u64 {
+    let i = r.table.find(left, right)
+    if i == NONE { i = new_pair(mut r, left, right) }
+    i.to_u64()
+}
+
+/// Forgets the pairs that are no longer there. A pair that is gone does not come back: its newer token is only made
+/// in one round.
+priv fn drop_dead(mut r: Run) {
+    r.table = PairTable.new()
+    r.heap.clear()
+    let k: u64 = 0
+    for i in 0..r.pairs.len() {
+        let p = r.pairs[i]
+        if p.count == 0 { continue }
+        r.pairs[k] = p
+        r.table.put(p.left, p.right, k.to_u32())
+        heap_add(mut r.heap, Entry { key: order_key(p), pair: k.to_u32() })
+        k += 1
+    }
+    r.pairs.truncate(k)
+    r.dead = 0
+}
+
+@derive(Copy)
+priv struct Entry {
+    key: u64
+    pair: u32
+}
+
+priv fn heap_add(mut heap: Vec<Entry>, x: Entry) {
+    let i = heap.len()
+    heap.push(x)
+    while i > 0 {
+        let up = (i - 1) / 2
+        let above = heap[up]
+        if above.key >= x.key { break }
+        heap[i] = above
+        i = up
+    }
+    heap[i] = x
+}
+
+priv fn heap_pop(mut heap: Vec<Entry>) {
+    let n = heap.len() - 1
+    let last = heap[n]
+    heap.truncate(n)
+    if n == 0 { return }
+    let i: u64 = 0
+    while true {
+        let c = i * 2 + 1
+        if c >= n { break }
+        if c + 1 < n && heap[c + 1].key > heap[c].key { c += 1 }
+        let below = heap[c]
+        if below.key <= last.key { break }
+        heap[i] = below
+        i = c
+    }
+    heap[i] = last
+}

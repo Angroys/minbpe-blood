@@ -1,0 +1,9 @@
+Package {
+    name: "minbpe"
+    version: "0.1.0"
+    entry: "minbpe.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

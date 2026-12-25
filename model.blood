@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+// The files are those of save() and load() in minbpe's base.py, Copyright (c) 2024 Andrej.
+
+namespace minbpe
+
+/// Write a file once this much has gathered.
+priv const CHUNK: u64 = 65536
+
+/// The line Python ends with when a file cannot be used.
+pub fn io_failure(e: std.sys.IoError) -> Failed {
+    let name = quoted(e.path)
+    let why = match e.kind {
+        .NotFound => "FileNotFoundError: [Errno 2] No such file or directory: $name"
+        .Denied => "PermissionError: [Errno 13] Permission denied: $name"
+        .NotDir => "NotADirectoryError: [Errno 20] Not a directory: $name"
+        .IsDir => "IsADirectoryError: [Errno 21] Is a directory: $name"
+        k => "OSError: ${k.message()}: $name"
+    }
+    Failed { why }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail io_failure(std.sys.IoError { kind, path: path.clone() }) }
+}
+
+/// Opens `path` for writing, lets `fill` add to a buffer until it says that it is done, and writes that.
+priv fn write_file(path: str, fill: |mut std.bytes.Bytes| -> bool) needs { std.sys.Fs } fails { Failed } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let out = std.bytes.Bytes.new()
+        let more = true
+        while more {
+            more = fill(mut out)
+            if out.len() >= CHUNK || !more {
+                try { std.sys.Fs.write_all(fd, out.view_of())? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail std.sys.IoError { kind, path: path.clone() }
+                    }
+                }
+                out.clear()
+            }
+        }
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { kind, .. } => fail io_failure(std.sys.IoError { kind, path: path.clone() }) }
+}
+
+/// Writes `prefix.model`, which `load` reads, and `prefix.vocab`, which is for people.
+pub fn Tokenizer.save(t: Tokenizer, prefix: str) needs { std.sys.Fs } fails { Failed } {
+    if t.kind is .Gpt4 { fail Failed { why: "NotImplementedError: GPT4Tokenizer cannot be saved." } }
+    let next: u64 = 0
+    write_file("$prefix.model") { mut out =>
+        if next == 0 {
+            out.push_str("minbpe v1\n${t.pattern}\n${t.specials.len()}\n")
+            for s in t.specials { out.push_str("${s.text} ${s.id}\n") }
+        }
+        if next < t.merges.len() {
+            let m = t.merges[next]
+            out.push_u64(m.left.to_u64())
+            out.push_byte(' ')
+            out.push_u64(m.right.to_u64())
+            out.push_byte('\n')
+        }
+        next += 1
+        next < t.merges.len()
+    }?
+    write_vocab(t, "$prefix.vocab")?
+}
+
+/// `save_vocab` of GPT4Tokenizer.
+pub fn Tokenizer.save_vocab(t: Tokenizer, path: str) needs { std.sys.Fs } fails { Failed } {
+    if !(t.kind is .Gpt4) { fail Failed { why: "AttributeError: only GPT4Tokenizer has 'save_vocab'" } }
+    write_vocab(t, path)?
+}
+
+/// A line for each token: the bytes, then the merges in their order, then other special tokens.
+priv fn write_vocab(t: Tokenizer, path: str) needs { std.sys.Fs } fails { Failed } {
+    let bytes = t.vocab.bytes.view_of()
+    let spans = t.vocab.spans.view_of()
+    // Which merge makes each token.
+    let made: Vec<u32> = Vec.filled(spans.len, NONE)
+    for i in 0..t.merges.len() { made[t.merges[i].id.to_u64()] = i.to_u32() }
+    let merges = t.merges.len()
+    let total = 256 + merges + t.vocab.extra.len()
+    let next: u64 = 0
+    write_file(path) { mut out =>
+        if next >= 256 + merges {
+            let s = t.vocab.extra[next - 256 - merges]
+            out.push_byte('[')
+            push_rendered(mut out, s.text)
+            out.push_str("] ${s.id}\n")
+        } else {
+            let id = if next < 256 { next } else { t.merges[next - 256].id.to_u64() }
+            if made[id] != NONE {
+                let m = t.merges[made[id].to_u64()]
+                out.push_byte('[')
+                push_rendered(mut out, span_of(bytes, spans, m.left))
+                out.push_str("][")
+                push_rendered(mut out, span_of(bytes, spans, m.right))
+                out.push_str("] -> ")
+            }
+            out.push_byte('[')
+            push_rendered(mut out, span_of(bytes, spans, id.to_u32()))
+            out.push_str("] ")
+            out.push_u64(id)
+            out.push_byte('\n')
+        }
+        next += 1
+        next < total
+    }?
+}
+
+priv fn span_of(bytes: [u8], spans: [Span32], id: u32) -> [u8] {
+    let s = spans[id.to_u64()]
+    bytes[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()]
+}
+
+/// The line from `at`, which moves to the next one. Python also ends lines at "\r".
+priv fn next_line(d: [u8], mut at: u64) -> [u8] {
+    let from = at
+    let i = at
+    while i < d.len && d[i] != '\n' && d[i] != '\r' { i += 1 }
+    at = if i >= d.len { i } else if d[i] == '\r' && i + 1 < d.len && d[i + 1] == '\n' { i + 2 } else { i + 1 }
+    d[from..i]
+}
+
+/// Reads a `.model` file.
+pub fn Tokenizer.load(mut t: Tokenizer, path: str) needs { std.sys.Fs } fails { Failed } {
+    if t.kind is .Gpt4 { fail Failed { why: "NotImplementedError: GPT4Tokenizer cannot be loaded." } }
+    if !path.ends_with(".model") { fail Failed { why: "AssertionError" } }
+    t.read_model(read_file(path)?)?
+}
+
+/// Takes the contents of a `.model` file.
+pub fn Tokenizer.read_model(mut t: Tokenizer, d: [u8]) fails { Failed } {
+    check_utf8(d)?
+    let at: u64 = 0
+    let line = next_line(d, mut at)
+    let p = stripped(line)
+    if line[p.from..p.to] != std.bytes.of_str("minbpe v1").view_of() { fail Failed { why: "AssertionError" } }
+    line = next_line(d, mut at)
+    p = stripped(line)
+    let pattern = std.text.from_utf8_lossy(line[p.from..p.to])
+    // The original sets the pattern before it can fail on the rest.
+    t.pattern = pattern
+    line = next_line(d, mut at)
+    p = stripped(line)
+    let left = number(line[p.from..p.to])?
+    let specials: Vec<Special> = []
+    while left > 0 {
+        left -= 1
+        line = next_line(d, mut at)
+        let w = words(line)
+        if w.len() < 2 { fail Failed { why: "ValueError: not enough values to unpack (expected 2, got ${w.len()})" } }
+        if w.len() > 2 { fail Failed { why: "ValueError: too many values to unpack (expected 2, got ${w.len()})" } }
+        put_special(mut specials, std.text.from_utf8_lossy(line[w[0].from..w[0].to]), number(line[w[1].from..w[1].to])?)
+    }
+    let merges: Vec<Merge> = []
+    let table = PairTable.new()
+    let missing = ""
+    let id: u32 = 256
+    while at < d.len {
+        line = next_line(d, mut at)
+        let w = words(line)
+        let pair: Vec<u32> = []
+        for i in 0..w.len() {
+            let n = number(line[w[i].from..w[i].to])?
+            if i == 2 { fail Failed { why: "ValueError: too many values to unpack (expected 2)" } }
+            let fits = n >= 0 && n < INSIDE.to_i64()
+            if !fits && missing.len() == 0 { missing = std.text.show(n) }
+            pair.push(if fits { n.to_u32() } else { NONE })
+        }
+        if pair.len() < 2 { fail Failed { why: "ValueError: not enough values to unpack (expected 2, got ${pair.len()})" } }
+        let known = table.find(pair[0], pair[1])
+        if known != NONE {
+            // The same pair again: it keeps its place and gets the new id.
+            merges[known.to_u64()].id = id
+        } else {
+            table.put(pair[0], pair[1], merges.len().to_u32())
+            merges.push(Merge { left: pair[0], right: pair[1], id })
+        }
+        id += 1
+    }
+    set_merges(mut t, merges, missing)?
+    // Here the special tokens are part of the vocabulary, and take the place of a token with the same id.
+    for s in specials {
+        if s.id >= 0 && s.id.to_u64() < t.vocab.spans.len() && t.vocab.spans[s.id.to_u64()].len != NONE {
+            t.vocab.spans[s.id.to_u64()] = Span32 { at: t.vocab.bytes.len().to_u32(), len: s.text.len().to_u32() }
+            t.vocab.bytes.push_bytes(s.text)
+        } else {
+            let again = false
+            for i in 0..t.vocab.extra.len() {
+                if t.vocab.extra[i].id == s.id {
+                    t.vocab.extra[i].text = s.text.clone()
+                    again = true
+                }
+            }
+            if !again { t.vocab.extra.push(Special { text: s.text.clone(), id: s.id }) }
+        }
+    }
+    t.specials = specials
+}
