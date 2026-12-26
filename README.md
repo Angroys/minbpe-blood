@@ -1,11 +1,8 @@
-# minbpe-blood
+# minbpe-blood: a minbpe CLI port in Blood for byte-pair encoding tokenization
 
-A byte-pair encoding tokenizer for language models, written in [Blood](https://github.com/anomalyco/blood). It is a
-port of [minbpe](https://github.com/karpathy/minbpe) (commit 1acefe8): the same merges, token ids, `.model` and
-`.vocab` files and error messages, much faster. This is an independent port, not made or endorsed by the minbpe
-project.
+minbpe-blood is a command-line byte-pair encoding tokenizer for language models, written in [Blood](https://github.com/anomalyco/blood) as a port of [minbpe](https://github.com/karpathy/minbpe) (commit 1acefe8). It is for running minbpe training, encoding, and decoding from the shell with the same merges, token ids, `.model` and `.vocab` files, and error messages. This is an independent port, not made or endorsed by the minbpe project. Blood is pre-alpha (built with 0.0.23), and so is this tool.
 
-Blood is pre-alpha, and so is this tool.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -78,6 +75,20 @@ three runs). 0.2 MB is minbpe's own test text; 0.9 MB is that five times; 13 MB 
 
 Training a basic tokenizer with 20,000 tokens on the 13 MB takes about 370 MB here. minbpe was not measured on that,
 as it would take hours.
+
+## Questions
+
+### Can minbpe-blood replace minbpe in Python workflows?
+
+No, it is a pre-alpha command-line program built on pre-alpha Blood 0.0.23 and cannot be imported as a Python library. It also does not download the GPT-4 vocabulary automatically, has not been checked against the real GPT-4 vocabulary, and is only tested on macOS on Apple silicon. Custom `-p` regex patterns use Blood's `regex` package and can differ from Python's `regex` on scripts, long property names, `\p{Emoji}`, fuzzy matching, or recursion, and texts are limited to 4 GB.
+
+### How fast is minbpe-blood compared to minbpe?
+
+In approximate single-run timings measured by this project on an Apple silicon Mac, training a 512-token regex tokenizer on 0.2 MB took 0.01 s and 5 MB of peak memory versus 14.9 s and 39 MB for minbpe. Encoding 0.9 MB took 0.04 s and 3.5 MB for basic versus 41 s and 344 MB, and 0.03 s and 3.5 MB for regex versus 2.2 s and 39 MB. Decoding 0.9 MB with regex took 0.04 s and 4.7 MB versus 0.16 s and 76 MB.
+
+### Does minbpe-blood produce the same tokenizer files as minbpe?
+
+In about 30,000 comparisons run by this project against minbpe across random texts, 25 patterns, special tokens, and damaged model files, training output, `.model` and `.vocab` files, token ids, decoded text, and error messages matched. Of minbpe's 21 own tests, 16 pass and the other 5 were not run because they compare against tiktoken, which was not installed.
 
 ## Licence
 
